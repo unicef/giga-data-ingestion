@@ -31,6 +31,7 @@ import BasicDataQualityCheck from "@/components/check-file-uploads/BasicDataQual
 import DataCheckItem from "@/components/check-file-uploads/DataCheckItem";
 import { useDownloadHelpers } from "@/components/check-file-uploads/Downloadlogic";
 import { useStore } from "@/context/store";
+import { useFacilityEntityLabels } from "@/hooks/useFacilityEntityLabels";
 import {
   Check,
   DQStatus,
@@ -160,6 +161,7 @@ function Assessment() {
     () => uploadQuery?.data ?? initialUploadResponse,
     [uploadQuery],
   );
+  const entity = useFacilityEntityLabels(uploadData);
 
   const {
     data: dqResultQuery,
@@ -359,7 +361,7 @@ function Assessment() {
           <div className="mb-8 flex items-stretch gap-2">
             <div className="flex h-full flex-1 flex-col rounded border border-[#e0e0e0] bg-white p-6">
               <h5 className="mb-2 text-sm font-semibold">
-                Total Schools Uploaded
+                Total {entity.plural} Uploaded
               </h5>
               {renderSummaryValue(rows)}
               <div className="mt-auto">
@@ -377,7 +379,7 @@ function Assessment() {
 
             <div className="flex h-full flex-1 flex-col rounded border border-[#e0e0e0] bg-white p-6">
               <h5 className="mb-4 text-sm font-semibold">
-                Total Schools Passed
+                Total {entity.plural} Passed
               </h5>
               {renderSummaryValue(rowsPassed)}
               <div className="mt-auto">
@@ -388,14 +390,14 @@ function Assessment() {
                   disabled={!areDownloadsReady || rowsPassed === 0}
                   onClick={handleDownloadPassedRows}
                 >
-                  Download Passed Schools
+                  Download Passed {entity.plural}
                 </Button>
               </div>
             </div>
 
             <div className="flex h-full flex-1 flex-col rounded border border-[#e0e0e0] bg-white p-6">
               <h5 className="mb-2 text-sm font-semibold">
-                Total Schools Rejected
+                Total {entity.plural} Rejected
               </h5>
               {renderSummaryValue(rowsFailed)}
               <div className="mt-auto">
@@ -406,7 +408,7 @@ function Assessment() {
                   disabled={!areDownloadsReady || rowsFailed === 0}
                   onClick={handleDownloadFailedRows}
                 >
-                  Download Rejected Schools
+                  Download Rejected {entity.plural}
                 </Button>
               </div>
             </div>

@@ -19,6 +19,7 @@ import DataQualityChecks from "@/components/check-file-uploads/ColumnChecks";
 import { useDownloadHelpers } from "@/components/check-file-uploads/Downloadlogic";
 import { ErrorComponent } from "@/components/common/ErrorComponent";
 import { PendingComponent } from "@/components/common/PendingComponent";
+import { useFacilityEntityLabels } from "@/hooks/useFacilityEntityLabels";
 import { Check } from "@/types/upload";
 import {
   DQStatus,
@@ -87,6 +88,7 @@ function Index() {
     () => uploadQuery?.data ?? initialUploadResponse,
     [uploadQuery],
   );
+  const entity = useFacilityEntityLabels(uploadData);
 
   const dqStatus = uploadData.dq_status;
   const isCompleted = dqStatus === DQStatus.COMPLETED;
@@ -348,7 +350,7 @@ function Index() {
           }}
         >
           <div style={cardStyle}>
-            <h5 style={cardHeaderStyle}>Total Schools Uploaded</h5>
+            <h5 style={cardHeaderStyle}>Total {entity.plural} Uploaded</h5>
             <p style={cardValueStyle}>{commaNumber(rows)}</p>
             <div style={cardButtonContainerStyle}>
               <Button
@@ -364,7 +366,7 @@ function Index() {
           </div>
 
           <div style={cardStyle}>
-            <h5 style={cardHeaderStyle}>Total Schools Passed</h5>
+            <h5 style={cardHeaderStyle}>Total {entity.plural} Passed</h5>
             <p style={cardValueStyle}>{commaNumber(rowsPassed)}</p>
             <div style={cardButtonContainerStyle}>
               <Button
@@ -374,13 +376,13 @@ function Index() {
                 disabled={rowsPassed === 0}
                 onClick={handleDownloadPassedRows}
               >
-                Download Passed Schools
+                Download Passed {entity.plural}
               </Button>
             </div>
           </div>
 
           <div style={cardStyle}>
-            <h5 style={cardHeaderStyle}>Total Schools Rejected</h5>
+            <h5 style={cardHeaderStyle}>Total {entity.plural} Rejected</h5>
             <p style={cardValueStyle}>{commaNumber(rowsFailed)}</p>
             <div style={cardButtonContainerStyle}>
               <Button
@@ -390,7 +392,7 @@ function Index() {
                 disabled={rowsFailed === 0}
                 onClick={handleDownloadFailedRows}
               >
-                Download Rejected Schools
+                Download Rejected {entity.plural}
               </Button>
             </div>
           </div>
@@ -440,7 +442,7 @@ function Index() {
                 marginBottom: "1rem",
               }}
             >
-              <h3 style={{ margin: 0 }}>School Location Map</h3>
+              <h3 style={{ margin: 0 }}>{entity.locationMapTitle}</h3>
               <Button
                 kind="primary"
                 size="sm"
@@ -469,7 +471,7 @@ function Index() {
                   border: "none",
                   display: "block",
                 }}
-                title="School Data Quality Map"
+                title={`${entity.plural} Data Quality Map`}
               />
             </div>
           </div>

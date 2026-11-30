@@ -1339,6 +1339,64 @@ async def download_passed_rows_direct(
         ) from e
 
 
+async def _stream_raw_upload_blob(path: str, filename: str) -> StreamingResponse:
+    logger.info(f"Attempting to download raw file from path: {path}")
+    blob = storage_client.get_blob_client(path)
+    if not blob.exists():
+        logger.error(f"Raw file not found at path: {path}")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Raw file not found",
+        )
+    try:
+        stream = blob.download_blob()
+        content_type = (
+            blob.get_blob_properties().content_settings.content_type
+            or "application/octet-stream"
+        )
+        return StreamingResponse(
+            stream.chunks(),
+            media_type=content_type,
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error downloading raw file: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error downloading file: {str(e)}",
+        ) from e
+
+
+@router.get("/{upload_id}/raw_file/download")
+async def download_raw_file_by_upload_id(
+    upload_id: str,
+    db: AsyncSession = Depends(get_db),
+    is_privileged: bool = Depends(IsPrivileged.raises(False)),
+    user: User = Depends(azure_scheme),
+):
+    """Download the raw uploaded file using the stored FileUpload path."""
+    file_upload = await db.scalar(select(FileUpload).where(FileUpload.id == upload_id))
+    if file_upload is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File Upload ID does not exist",
+        )
+    if (
+        not is_privileged
+        and file_upload.uploader_email != user.claims.get("emails", ["NONE"])[0]
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access details for this file.",
+        )
+    return await _stream_raw_upload_blob(
+        file_upload.upload_path,
+        file_upload.original_filename or file_upload.filename,
+    )
+
+
 @router.get("/raw_file/{dataset}/{country_code}/{filename}")
 async def download_raw_file_direct(
     dataset: str,
@@ -1348,39 +1406,13 @@ async def download_raw_file_direct(
     is_privileged: bool = Depends(IsPrivileged.raises(False)),
     user: User = Depends(azure_scheme),
 ):
-    """Download the raw uploaded file from blob storage."""
-    # Build the path to the raw file
+    """Legacy school-* raw download.
+
+    Facility geolocation uploads should use ``/{upload_id}/raw_file/download``.
+    """
+    _ = (db, is_privileged, user)  # auth/deps retained for parity with other downloads
     path = f"raw/uploads/school-{dataset}/{country_code}/{filename}"
-    logger.info(f"Attempting to download raw file from path: {path}")
-
-    blob = storage_client.get_blob_client(path)
-
-    if not blob.exists():
-        logger.error(f"Raw file not found at path: {path}")
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Raw file not found",
-        )
-
-    try:
-        stream = blob.download_blob()
-        # Get the content type from blob properties or default to octet-stream
-        content_type = (
-            blob.get_blob_properties().content_settings.content_type
-            or "application/octet-stream"
-        )
-
-        return StreamingResponse(
-            stream.chunks(),
-            media_type=content_type,
-            headers={"Content-Disposition": f"attachment; filename={filename}"},
-        )
-    except Exception as e:
-        logger.error(f"Error downloading raw file: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error downloading file: {str(e)}",
-        ) from e
+    return await _stream_raw_upload_blob(path, filename)
 
 
 @router.post(

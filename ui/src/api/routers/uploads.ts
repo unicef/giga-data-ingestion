@@ -185,13 +185,10 @@ export default function routes(axi: AxiosInstance) {
       );
     },
     download_raw_file: (params: {
-      dataset: string;
-      country_code: string;
-      filename: string;
+      upload_id: string;
     }): Promise<AxiosResponse<Blob>> => {
-      const { dataset, country_code, filename } = params;
-
-      return axi.get(`upload/raw_file/${dataset}/${country_code}/${filename}`, {
+      const { upload_id } = params;
+      return axi.get(`upload/${upload_id}/raw_file/download`, {
         responseType: "blob",
       });
     },

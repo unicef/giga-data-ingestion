@@ -57,6 +57,8 @@ class DqReportPdfRequest(BaseModel):
     # From facility profile portal.metadata (name + label). When set, the PDF
     # renderer uses these instead of hardcoded metadata rows.
     metadataFields: list[dict[str, str]] | None = None
+    # From facility profile dagster.enable_connectivity.
+    enableConnectivity: bool | None = None
     valueMaps: dict[str, Any] | None = None
 
     @field_validator("uploadDate", mode="before")

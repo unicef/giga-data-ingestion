@@ -31,6 +31,7 @@ import BasicDataQualityCheck from "@/components/check-file-uploads/BasicDataQual
 import DataCheckItem from "@/components/check-file-uploads/DataCheckItem";
 import { useDownloadHelpers } from "@/components/check-file-uploads/Downloadlogic";
 import { useStore } from "@/context/store";
+import { useFacilityEntityLabels } from "@/hooks/useFacilityEntityLabels";
 import {
   Check,
   DQStatus,
@@ -164,6 +165,7 @@ function Success() {
     () => uploadQuery?.data ?? initialUploadResponse,
     [uploadQuery],
   );
+  const entity = useFacilityEntityLabels(uploadData);
 
   const {
     data: dqResultQuery,
@@ -418,7 +420,7 @@ function Success() {
               <div className="mb-8 flex items-stretch gap-4">
                 <div className="flex h-full flex-1 flex-col rounded border border-[#e0e0e0] bg-white p-6">
                   <h5 className="mb-4 text-sm font-semibold">
-                    Total Schools Uploaded
+                    Total {entity.plural} Uploaded
                   </h5>
                   <p className="mb-4 text-2xl font-semibold">
                     {commaNumber(rows)}
@@ -438,7 +440,7 @@ function Success() {
 
                 <div className="flex h-full flex-1 flex-col rounded border border-[#e0e0e0] bg-white p-6">
                   <h5 className="mb-4 text-sm font-semibold">
-                    Total Schools Passed
+                    Total {entity.plural} Passed
                   </h5>
                   <p className="mb-4 text-2xl font-semibold">
                     {commaNumber(rowsPassed)}
@@ -451,14 +453,14 @@ function Success() {
                       disabled={rowsPassed == 0}
                       onClick={handleDownloadPassedRows}
                     >
-                      Download Passed Schools
+                      Download Passed {entity.plural}
                     </Button>
                   </div>
                 </div>
 
                 <div className="flex h-full flex-1 flex-col rounded border border-[#e0e0e0] bg-white p-6">
                   <h5 className="mb-4 text-sm font-semibold">
-                    Total Schools Rejected
+                    Total {entity.plural} Rejected
                   </h5>
                   <p className="mb-4 text-2xl font-semibold">
                     {commaNumber(rowsFailed)}
@@ -471,7 +473,7 @@ function Success() {
                       disabled={rowsFailed == 0}
                       onClick={handleDownloadFailedRows}
                     >
-                      Download Rejected Schools
+                      Download Rejected {entity.plural}
                     </Button>
                   </div>
                 </div>

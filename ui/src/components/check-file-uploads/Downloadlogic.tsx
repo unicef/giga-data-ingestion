@@ -76,14 +76,9 @@ export function useDownloadHelpers(
   }
 
   async function handleDownloadRawFile() {
-    // Extract filename from upload_path (e.g., "raw/uploads/school-geolocation/MOZ/filename.csv" -> "filename.csv")
-    const pathParts = uploadData.upload_path?.split("/") || [];
-    const filename = pathParts[pathParts.length - 1];
-
+    // Resolve via upload id so facility-geolocation paths are used, not school-*.
     const blob = await downloadRawFile({
-      dataset: uploadData.dataset,
-      country_code: uploadData.country,
-      filename: filename,
+      upload_id: uploadData.id,
     });
     if (blob) saveFile(blob);
   }

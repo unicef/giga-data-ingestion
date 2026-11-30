@@ -43,6 +43,8 @@ export const DataQualityReportEmailProps = z.object({
   metadataFields: z
     .array(z.object({ name: z.string(), label: z.string() }))
     .optional(),
+  // From facility profile dagster.enable_connectivity; hides connectivity maps when false.
+  enableConnectivity: z.boolean().optional(),
   valueMaps: z
     .object({
       education: z

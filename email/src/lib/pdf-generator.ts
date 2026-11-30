@@ -30,6 +30,8 @@ export interface PDFReportData extends DataQualityReportEmailProps {
   uploadMetadata?: Record<string, string | number | null | undefined>;
   /** From facility profile ``portal.metadata``; preferred over hardcoded rows. */
   metadataFields?: Array<{ name: string; label: string }>;
+  /** From facility profile; when false, connectivity value maps are omitted. */
+  enableConnectivity?: boolean;
   valueMaps?: {
     education?: ValueMapRow[];
     electricity?: ValueMapRow[];
@@ -420,6 +422,8 @@ async function buildContext(data: PDFReportData) {
   const es = entity.lowerSingular;
   const isSchool = es === "school";
   const levelWord = isSchool ? "educational level" : "level";
+  const levelMapTitle = isSchool ? "Education level" : "Facility level";
+  const enableConnectivity = data.enableConnectivity ?? isSchool;
 
   const uploaded = Number(summary.rows ?? 0) || 0;
   const approved = Number(
@@ -618,7 +622,9 @@ async function buildContext(data: PDFReportData) {
   const valueMaps = data.valueMaps ?? {};
   const educationMaps = valueMaps.education ?? [];
   const electricityMaps = valueMaps.electricity ?? [];
-  const connectivityAll = valueMaps.connectivity ?? [];
+  const connectivityAll = enableConnectivity
+    ? (valueMaps.connectivity ?? [])
+    : [];
 
   const hasEducationMaps = educationMaps.length > 0;
   const hasElectricityMaps = electricityMaps.length > 0;
@@ -718,6 +724,7 @@ async function buildContext(data: PDFReportData) {
     rejectedSections,
     warningsPage1Sections,
     warningsPage2Rows,
+    levelMapTitle,
     educationMaps,
     electricityMaps,
     connectivityPage2,

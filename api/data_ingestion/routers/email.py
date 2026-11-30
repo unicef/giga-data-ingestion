@@ -27,20 +27,61 @@ from data_ingestion.schemas.email import (
 )
 from data_ingestion.settings import settings
 
-
-def _entity_for_dataset(dataset: str) -> dict[str, str]:
-    """Map dataset name to entity labels used in the PDF template."""
-    if dataset in {"health", "health-master"}:
-        return {
-            "plural": "Health Centers",
-            "lowerPlural": "health centers",
-            "lowerSingular": "health center",
-        }
-    return {
+_ENTITY_BY_FACILITY_TYPE: dict[str, dict[str, str]] = {
+    "school": {
         "plural": "Schools",
         "lowerPlural": "schools",
         "lowerSingular": "school",
+    },
+    "health": {
+        "plural": "Health Facilities",
+        "lowerPlural": "health facilities",
+        "lowerSingular": "health facility",
+    },
+}
+
+
+def _entity_from_facility_type(facility_type: str) -> dict[str, str]:
+    known = _ENTITY_BY_FACILITY_TYPE.get(facility_type)
+    if known is not None:
+        return known
+    singular = facility_type.replace("_", " ").strip() or "facility"
+    plural = singular if singular.endswith("s") else f"{singular}s"
+    return {
+        "plural": plural.title(),
+        "lowerPlural": plural.lower(),
+        "lowerSingular": singular.lower(),
     }
+
+
+def _entity_for_dataset(
+    dataset: str,
+    facility_type: str | None = None,
+) -> dict[str, str]:
+    """Map dataset / facility_type to entity labels used in the PDF template."""
+    if facility_type:
+        return _entity_from_facility_type(facility_type)
+    if dataset in {"health", "health-master"}:
+        return _entity_from_facility_type("health")
+    return _entity_from_facility_type("school")
+
+
+def _facility_profile_for_upload(file_upload: FileUpload):
+    """Return the ADLS facility profile for a geolocation upload, if any."""
+    schema_key = file_upload.schema_key
+    if not schema_key or file_upload.dataset != "geolocation":
+        return None
+    try:
+        from data_ingestion.facility_profiles import (
+            FacilityProfileError,
+            get_facility_profile,
+        )
+
+        return get_facility_profile(schema_key)
+    except FacilityProfileError:
+        return None
+    except Exception:
+        return None
 
 
 def _load_upload_metadata(metadata_json_path: str) -> dict | None:
@@ -68,27 +109,20 @@ def _load_value_maps(dq_report_path: str) -> dict | None:
     return None
 
 
-def _metadata_fields_for_upload(file_upload: FileUpload) -> list[dict[str, str]] | None:
-    """Load PDF metadata field defs from the facility profile when present."""
-    schema_key = file_upload.schema_key
-    if not schema_key or file_upload.dataset != "geolocation":
-        return None
-    try:
-        from data_ingestion.facility_profiles import (
-            FacilityProfileError,
-            get_facility_profile,
-        )
-
-        profile = get_facility_profile(schema_key)
-    except FacilityProfileError:
-        return None
-    except Exception:
-        return None
-    form = profile.portal.metadata
-    if form is None:
-        return None
-    fields = form.pdf_field_defs()
-    return fields or None
+def _apply_facility_profile_to_pdf_payload(
+    payload: dict, file_upload: FileUpload
+) -> None:
+    profile = _facility_profile_for_upload(file_upload)
+    if profile is None:
+        return
+    if not payload.get("entity"):
+        payload["entity"] = _entity_from_facility_type(profile.facility_type)
+    if not payload.get("metadataFields") and profile.portal.metadata is not None:
+        fields = profile.portal.metadata.pdf_field_defs()
+        if fields:
+            payload["metadataFields"] = fields
+    if "enableConnectivity" not in payload:
+        payload["enableConnectivity"] = profile.dagster.enable_connectivity
 
 
 def _enrich_pdf_payload_from_file_upload(
@@ -101,10 +135,9 @@ def _enrich_pdf_payload_from_file_upload(
         upload_meta = _load_upload_metadata(file_upload.metadata_json_path)
         if upload_meta is not None:
             payload["uploadMetadata"] = upload_meta
-    if not payload.get("metadataFields"):
-        metadata_fields = _metadata_fields_for_upload(file_upload)
-        if metadata_fields is not None:
-            payload["metadataFields"] = metadata_fields
+
+    _apply_facility_profile_to_pdf_payload(payload, file_upload)
+
     if not payload.get("valueMaps") and file_upload.dq_report_path:
         value_maps = _load_value_maps(file_upload.dq_report_path)
         if value_maps is not None:
