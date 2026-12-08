@@ -146,7 +146,21 @@ function ColumnsTable({
               }}
             >
               <div className="min-w-0">
-                <div className="font-semibold">{column.name}</div>
+                <div className="flex flex-wrap items-center gap-2 font-semibold">
+                  {column.name}
+                  {resolvedColumn?.origin === "core" &&
+                    resolvedColumn.store_on_member_table && (
+                      <Tag type="green" size="sm">
+                        On this table
+                      </Tag>
+                    )}
+                  {resolvedColumn?.origin === "core" &&
+                    (resolvedColumn.overridden_fields?.length ?? 0) > 0 && (
+                      <Tag type="purple" size="sm">
+                        Adjusted
+                      </Tag>
+                    )}
+                </div>
                 {column.description && (
                   <div className="truncate text-xs text-giga-dark-gray">
                     {column.description}
@@ -875,6 +889,7 @@ function DatasetDetail({ datasetKey }: DatasetDetailProps) {
             initialColumnName={editColumnName ?? undefined}
             initialColumn={editColumn}
             lockToInitialType
+            showMemberTableDefault={isCoreSchema}
           />
           <ManageColumnGroupsModal
             datasetKey={datasetKey}

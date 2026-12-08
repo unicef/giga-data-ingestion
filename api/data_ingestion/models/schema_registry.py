@@ -167,6 +167,15 @@ class SchemaVersionColumn(BaseModel):
     dynamic_max: Mapped[str | None] = mapped_column(VARCHAR(255), nullable=True)
     precision_min: Mapped[int | None] = mapped_column(Integer(), nullable=True)
     critical_for: Mapped[str | None] = mapped_column(VARCHAR(20), nullable=True)
+    # owned: a column defined on this schema. override: a member's own
+    # settings for a column imported from the core schema.
+    column_kind: Mapped[str] = mapped_column(
+        VARCHAR(20), nullable=False, default="owned", server_default="owned"
+    )
+    # On a core column this is the default for member tables. On an override,
+    # null means "use the core default".
+    store_on_member_table: Mapped[bool | None] = mapped_column(Boolean(), nullable=True)
+    overridden_fields: Mapped[list | None] = mapped_column(JSONB(), nullable=True)
 
 
 class SchemaDatasetLink(BaseModel):

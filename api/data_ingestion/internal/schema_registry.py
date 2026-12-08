@@ -66,6 +66,13 @@ REGISTRY_COLUMN_FIELDS = [
     "dynamic_max",
     "precision_min",
     "critical_for",
+    "store_on_member_table",
+]
+
+# Settings a member schema may set for a column imported from core.
+# A field left out of the adjustment keeps the core value.
+ADJUSTABLE_COLUMN_FIELDS = [
+    field for field in REGISTRY_COLUMN_FIELDS if field != "name"
 ]
 
 
@@ -75,9 +82,55 @@ REGISTRY_COLUMN_FIELDS = [
 
 
 def _column_response(column: SchemaVersionColumn) -> RegistryColumn:
-    return RegistryColumn(
-        **{field: getattr(column, field) for field in REGISTRY_COLUMN_FIELDS}
-    )
+    values = {field: getattr(column, field) for field in REGISTRY_COLUMN_FIELDS}
+    values["column_kind"] = getattr(column, "column_kind", None) or "owned"
+    values["overridden_fields"] = list(getattr(column, "overridden_fields", None) or [])
+    return RegistryColumn(**values)
+
+
+def _is_override(column: RegistryColumn) -> bool:
+    return column.column_kind == "override"
+
+
+def apply_core_override(
+    core: RegistryColumn, override: RegistryColumn | None
+) -> tuple[RegistryColumn, list[str], str]:
+    """Return the member's effective column, the fields it set, and the table-flag source."""
+    values = core.model_dump()
+    overridden = []
+    store_origin = "core"
+    if override is not None:
+        for field in override.overridden_fields:
+            if field not in values or field in {
+                "name",
+                "column_kind",
+                "overridden_fields",
+            }:
+                continue
+            values[field] = getattr(override, field)
+            overridden.append(field)
+            if field == "store_on_member_table":
+                store_origin = "member"
+    values["column_kind"] = "owned"
+    values["overridden_fields"] = overridden
+    if store_origin == "core":
+        values["store_on_member_table"] = bool(core.store_on_member_table)
+    return RegistryColumn(**values), overridden, store_origin
+
+
+def _override_from_patch(
+    core: RegistryColumn, column_name: str, patch: dict
+) -> RegistryColumn | None:
+    fields = [field for field in ADJUSTABLE_COLUMN_FIELDS if field in patch]
+    if not fields:
+        return None
+    values = core.model_dump()
+    for field in fields:
+        values[field] = patch[field]
+    values["name"] = column_name
+    values["column_kind"] = "override"
+    values["overridden_fields"] = fields
+    return RegistryColumn(**values)
 
 
 async def get_schema_version(
@@ -115,7 +168,11 @@ async def get_registry_columns(
                 detail=f"Schema version {as_of_version} not found",
             )
         return []
-    return [_column_response(column) for column in schema_version.columns]
+    return [
+        column
+        for column in (_column_response(column) for column in schema_version.columns)
+        if not _is_override(column)
+    ]
 
 
 async def count_registry_columns(db: AsyncSession, dataset: SchemaDataset) -> int:
@@ -845,11 +902,13 @@ async def get_resolved_schema(
             status.HTTP_404_NOT_FOUND,
             detail=f"Schema version {member_version} not found for {dataset.key}",
         )
-    member_columns = (
+    member_rows = (
         [_column_response(column) for column in member_schema_version.columns]
         if member_schema_version
         else []
     )
+    member_columns = [column for column in member_rows if not _is_override(column)]
+    overrides = {column.name: column for column in member_rows if _is_override(column)}
     core = await get_group_core(db, dataset)
 
     # A core schema is governed like any other schema, but cannot be applied by
@@ -889,21 +948,31 @@ async def get_resolved_schema(
                 ),
             )
 
-    columns = [
-        ResolvedRegistryColumn(
-            **column.model_dump(),
-            origin="core",
-            owner_schema_key=core.key,
-            read_only=True,
+    columns = []
+    for column in core_columns:
+        effective, _overridden, store_origin = apply_core_override(
+            column, overrides.get(column.name)
         )
-        for column in core_columns
-    ]
+        columns.append(
+            ResolvedRegistryColumn(
+                **effective.model_dump(),
+                origin="core",
+                owner_schema_key=core.key,
+                read_only=False,
+                store_on_member_table_origin=store_origin,
+                core_values=column,
+            )
+        )
     columns.extend(
         ResolvedRegistryColumn(
-            **column.model_dump(),
-            origin="member",
-            owner_schema_key=dataset.key,
-            read_only=False,
+            **{
+                **column.model_dump(),
+                "store_on_member_table": True,
+                "origin": "member",
+                "owner_schema_key": dataset.key,
+                "read_only": False,
+                "store_on_member_table_origin": "member",
+            }
         )
         for column in member_columns
     )
@@ -1183,6 +1252,20 @@ async def create_proposal(  # noqa: C901
             proposed_by_id=proposed_by_id,
             proposed_by_email=proposed_by_email,
         )
+    if proposal_type == "adjust":
+        if not column_name:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                detail="column_name is required for adjust proposals",
+            )
+        return await create_adjustment_proposal(
+            db,
+            dataset=dataset,
+            column_name=column_name,
+            after_state=after_state,
+            proposed_by_id=proposed_by_id,
+            proposed_by_email=proposed_by_email,
+        )
     if proposal_type == "placement":
         return await create_placement_proposal(
             db,
@@ -1295,6 +1378,186 @@ async def create_proposal(  # noqa: C901
             actor_id=proposed_by_id,
             actor_email=proposed_by_email,
         )
+    )
+    await db.commit()
+    await db.refresh(proposal)
+    return proposal
+
+
+async def _current_override(
+    db: AsyncSession, dataset: SchemaDataset, column_name: str
+) -> RegistryColumn | None:
+    version = await get_schema_version(db, dataset)
+    if version is None:
+        return None
+    for column in version.columns:
+        if (
+            column.name == column_name
+            and getattr(column, "column_kind", "owned") == "override"
+        ):
+            return _column_response(column)
+    return None
+
+
+async def create_adjustment_proposal(
+    db: AsyncSession,
+    *,
+    dataset: SchemaDataset,
+    column_name: str,
+    after_state: dict | None,
+    proposed_by_id: str,
+    proposed_by_email: str,
+) -> SchemaProposal:
+    """Save a member schema's own settings for one imported core column."""
+    if dataset.role != "member" or dataset.group_id is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Only a member schema can adjust an imported column",
+        )
+    core = await get_group_core(db, dataset)
+    if core is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="This schema group has no core schema",
+        )
+    core_column = await get_registry_column(db, core.key, column_name)
+    if core_column is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            detail="Column is not on the core schema",
+        )
+    patch = dict(after_state or {})
+    unknown = set(patch) - set(ADJUSTABLE_COLUMN_FIELDS)
+    if unknown:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown column field(s): {', '.join(sorted(unknown))}",
+        )
+    existing_pending = await db.scalar(
+        select(SchemaProposal).where(
+            SchemaProposal.dataset_id == dataset.id,
+            SchemaProposal.column_name == column_name,
+            SchemaProposal.status == "pending",
+        )
+    )
+    if existing_pending is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="A pending proposal already exists for this column",
+        )
+    try:
+        override = _override_from_patch(core_column, column_name, patch)
+        effective, _fields, _origin = apply_core_override(core_column, override)
+        current = await _current_override(db, dataset, column_name)
+        before, _fields, _origin = apply_core_override(core_column, current)
+    except ValidationError as err:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=err.errors(),
+        ) from err
+
+    proposal = SchemaProposal(
+        dataset_id=dataset.id,
+        column_name=column_name,
+        proposal_type="adjust",
+        before_state=before.model_dump(),
+        after_state=effective.model_dump(),
+        proposed_by_id=proposed_by_id,
+        proposed_by_email=proposed_by_email,
+    )
+    db.add(proposal)
+    await db.flush()
+    db.add(
+        SchemaProposalAuditLog(
+            proposal_id=proposal.id,
+            action="proposed",
+            actor_id=proposed_by_id,
+            actor_email=proposed_by_email,
+        )
+    )
+    await db.commit()
+    await db.refresh(proposal)
+    return proposal
+
+
+async def approve_adjustment_proposal(
+    db: AsyncSession,
+    proposal: SchemaProposal,
+    *,
+    actor_id: str,
+    actor_email: str,
+) -> SchemaProposal:
+    dataset = await db.get(SchemaDataset, proposal.dataset_id)
+    if dataset is None or dataset.archived_at is not None or dataset.role != "member":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="Only an active member schema can adjust an imported column",
+        )
+    try:
+        core = await get_group_core(db, dataset)
+        if core is None:
+            raise ValueError("This schema group has no core schema")
+        core_column = await get_registry_column(db, core.key, proposal.column_name)
+        if core_column is None:
+            raise ValueError("Column is no longer on the core schema")
+        after = RegistryColumn(**(proposal.after_state or {}))
+        fields = [
+            field
+            for field in after.overridden_fields
+            if field in ADJUSTABLE_COLUMN_FIELDS
+        ]
+        owned = await get_registry_columns(db, dataset.key)
+        columns = list(owned)
+        if fields:
+            columns.append(
+                after.model_copy(
+                    update={"column_kind": "override", "overridden_fields": fields}
+                )
+            )
+        version = await publish_schema_version(
+            db,
+            dataset,
+            columns,
+            source="proposal",
+            actor_id=actor_id,
+            actor_email=actor_email,
+            proposal_id=proposal.id,
+            drop_override_names=set() if fields else {proposal.column_name},
+        )
+    except Exception as err:  # noqa: BLE001
+        await db.rollback()
+        proposal = await get_proposal(db, proposal.id)
+        proposal.status = "apply_failed"
+        proposal.apply_error = str(err)
+        db.add(
+            SchemaProposalAuditLog(
+                proposal_id=proposal.id,
+                action="apply_failed",
+                actor_id=actor_id,
+                actor_email=actor_email,
+            )
+        )
+        await db.commit()
+        await db.refresh(proposal)
+        return proposal
+
+    proposal.status = "approved"
+    proposal.schema_version = version.version
+    db.add_all(
+        [
+            SchemaProposalAuditLog(
+                proposal_id=proposal.id,
+                action="approved",
+                actor_id=actor_id,
+                actor_email=actor_email,
+            ),
+            SchemaProposalAuditLog(
+                proposal_id=proposal.id,
+                action="applied",
+                actor_id=actor_id,
+                actor_email=actor_email,
+            ),
+        ]
     )
     await db.commit()
     await db.refresh(proposal)
@@ -1517,6 +1780,12 @@ async def get_proposal(db: AsyncSession, proposal_id: str) -> SchemaProposal:
 async def get_proposal_diff(proposal: SchemaProposal) -> list[ProposalDiffField]:
     if proposal.proposal_type == "placement":
         return diff_placement_states(proposal.before_state, proposal.after_state)
+    if proposal.proposal_type == "adjust":
+        before = (
+            RegistryColumn(**proposal.before_state) if proposal.before_state else None
+        )
+        after = RegistryColumn(**proposal.after_state) if proposal.after_state else None
+        return diff_columns(before, after)
 
     before = RegistryColumn(**proposal.before_state) if proposal.before_state else None
     after = None
@@ -1564,8 +1833,20 @@ async def publish_schema_version(
     actor_id: str,
     actor_email: str,
     proposal_id: str | None = None,
+    drop_override_names: set[str] | None = None,
 ) -> SchemaVersion:
     current = await get_schema_version(db, dataset)
+    incoming_names = {column.name for column in columns}
+    dropped = drop_override_names or set()
+    preserved: list[RegistryColumn] = []
+    if current is not None:
+        for existing in current.columns:
+            if getattr(existing, "column_kind", "owned") != "override":
+                continue
+            if existing.name in incoming_names or existing.name in dropped:
+                continue
+            preserved.append(_column_response(existing))
+    columns = [*columns, *preserved]
     version = SchemaVersion(
         dataset_id=dataset.id,
         version=(current.version + 1) if current else 1,
@@ -2341,6 +2622,13 @@ async def approve_proposal(
         raise HTTPException(status.HTTP_409_CONFLICT, detail="Proposal is not pending")
     if proposal.proposal_type == "promote":
         return await approve_promotion_proposal(
+            db,
+            proposal,
+            actor_id=actor_id,
+            actor_email=actor_email,
+        )
+    if proposal.proposal_type == "adjust":
+        return await approve_adjustment_proposal(
             db,
             proposal,
             actor_id=actor_id,

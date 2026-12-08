@@ -34,7 +34,7 @@ interface ColumnDetailProps {
 function MetaItem({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="border-b border-carbon-datatable-grey py-3 last:border-b-0">
-      <span className="block text-sm text-giga-dark-gray">{label}</span>
+      <span className="text-sm text-giga-dark-gray">{label}</span>
       <div className="mt-1">{children}</div>
     </div>
   );
@@ -48,6 +48,8 @@ function booleanLabel(value: boolean | null | undefined) {
 function ColumnDetail({ datasetKey, columnName }: ColumnDetailProps) {
   const navigate = useNavigate();
   const [editOpen, setEditOpen] = useState(false);
+  const [adjustOpen, setAdjustOpen] = useState(false);
+  const [adjustmentCreated, setAdjustmentCreated] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [promotionCreated, setPromotionCreated] = useState(false);
@@ -105,7 +107,7 @@ function ColumnDetail({ datasetKey, columnName }: ColumnDetailProps) {
     (resolvedColumn != null && resolvedColumn.owner_schema_key !== datasetKey);
 
   const canPromote = isMember && isOwnedHere && !isArchived && !isInherited;
-  // Inherited/imported core columns are read-only on member schemas.
+  const canAdjust = isMember && isInherited && !isArchived;
   const canEdit = isOwnedHere && !isArchived && !isInherited;
   const canDelete = canEdit;
 
@@ -204,6 +206,11 @@ function ColumnDetail({ datasetKey, columnName }: ColumnDetailProps) {
                   Promote to core
                 </Button>
               )}
+              {canAdjust && (
+                <Button kind="tertiary" onClick={() => setAdjustOpen(true)}>
+                  Adjust for this schema
+                </Button>
+              )}
               {canEdit && (
                 <Button kind="tertiary" onClick={() => setEditOpen(true)}>
                   Edit
@@ -255,6 +262,13 @@ function ColumnDetail({ datasetKey, columnName }: ColumnDetailProps) {
                     ) : (
                       <Tag type="teal">OWNED</Tag>
                     )}
+                  </MetaItem>
+                  <MetaItem label="Stored on this table">
+                    {isInherited
+                      ? column.store_on_member_table
+                        ? "Yes"
+                        : "No"
+                      : "Yes"}
                   </MetaItem>
                   <MetaItem label="Nullable">
                     {booleanLabel(column.is_nullable)}
@@ -372,6 +386,31 @@ function ColumnDetail({ datasetKey, columnName }: ColumnDetailProps) {
           <ProposeChangeModal
             datasetKey={datasetKey}
             columns={ownedColumns}
+            open={adjustOpen}
+            schemaOnly
+            coreColumn={resolvedColumn?.core_values}
+            onClose={() => setAdjustOpen(false)}
+            onCreated={() => {
+              setAdjustOpen(false);
+              setAdjustmentCreated(true);
+            }}
+            initialProposalType="edit"
+            initialColumnName={columnName}
+            initialColumn={canAdjust ? resolvedColumn : undefined}
+            lockToInitialType
+          />
+          {adjustmentCreated && (
+            <InlineNotification
+              kind="success"
+              title="Adjustment proposal created"
+              subtitle="Approve it to apply these settings on this schema."
+              onCloseButtonClick={() => setAdjustmentCreated(false)}
+            />
+          )}
+          <ProposeChangeModal
+            datasetKey={datasetKey}
+            columns={ownedColumns}
+            showMemberTableDefault={dataset?.role === "core"}
             open={editOpen}
             onClose={() => setEditOpen(false)}
             initialProposalType="edit"

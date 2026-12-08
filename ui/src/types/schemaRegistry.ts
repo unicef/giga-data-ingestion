@@ -1,4 +1,10 @@
-export type ProposalType = "add" | "edit" | "delete" | "promote" | "placement";
+export type ProposalType =
+  | "add"
+  | "edit"
+  | "delete"
+  | "promote"
+  | "placement"
+  | "adjust";
 export type ProposalStatus =
   | "pending"
   | "approved"
@@ -76,12 +82,17 @@ export interface RegistryColumn {
   dynamic_max: string | null;
   precision_min: number | null;
   critical_for: CriticalFor | null;
+  column_kind?: "owned" | "override";
+  store_on_member_table?: boolean | null;
+  overridden_fields?: string[];
 }
 
 export interface ResolvedRegistryColumn extends RegistryColumn {
   origin: ColumnOrigin;
   owner_schema_key: string;
   read_only: boolean;
+  store_on_member_table_origin?: "core" | "member";
+  core_values?: RegistryColumn | null;
 }
 
 export interface SchemaVersionReference {

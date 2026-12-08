@@ -3,7 +3,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-ProposalType = Literal["add", "edit", "delete", "promote", "placement"]
+ProposalType = Literal["add", "edit", "delete", "promote", "placement", "adjust"]
 ProposalStatus = Literal["pending", "approved", "rejected", "apply_failed"]
 CriticalFor = Literal["always", "create_only"]
 SchemaRole = Literal["core", "member"]
@@ -121,6 +121,9 @@ class RegistryColumn(BaseModel):
     # giga-dagster's data_quality_checks/critical.py. Other dataset types
     # treat every mandatory column as automatically critical.
     critical_for: CriticalFor | None = None
+    column_kind: Literal["owned", "override"] = "owned"
+    store_on_member_table: bool | None = None
+    overridden_fields: list[str] = Field(default_factory=list)
 
     @field_validator("data_type", mode="before")
     @classmethod
@@ -181,6 +184,10 @@ class ResolvedRegistryColumn(RegistryColumn):
     origin: ColumnOrigin
     owner_schema_key: str
     read_only: bool
+    # Where the member-table choice came from. Core means the member has not
+    # chosen and the core column's default is in effect.
+    store_on_member_table_origin: Literal["core", "member"] = "member"
+    core_values: RegistryColumn | None = None
 
 
 class SchemaVersionReference(BaseModel):

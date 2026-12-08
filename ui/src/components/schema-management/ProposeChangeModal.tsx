@@ -41,9 +41,94 @@ interface ProposeChangeModalProps {
   initialColumn?: RegistryColumn;
   /** When true, hide Add/Edit/Delete switcher and lock the column. */
   lockToInitialType?: boolean;
+  /** Core schemas choose the default for storing this column on member tables. */
+  showMemberTableDefault?: boolean;
+  /** Edit an imported column for this member schema only. */
+  schemaOnly?: boolean;
+  /** Core column used to keep unchanged settings inherited. */
+  coreColumn?: RegistryColumn | null;
+  onCreated?: () => void;
 }
 
 const CREATE_NEW_GROUP = "__create_new__";
+const SCHEMA_ONLY_MESSAGE = "This column is being edited for this schema only.";
+
+const ADJUSTABLE_FIELDS = [
+  "data_type",
+  "is_nullable",
+  "is_important",
+  "description",
+  "source",
+  "column_group",
+  "is_system_generated",
+  "is_mandatory",
+  "is_unique",
+  "primary_key",
+  "domain_values",
+  "range_min",
+  "range_max",
+  "precision_min",
+  "critical_for",
+] as const;
+
+const NULL_BOOLEAN_DEFAULTS: Record<string, boolean> = {
+  is_nullable: true,
+  is_important: false,
+  is_mandatory: false,
+  is_unique: false,
+  primary_key: false,
+};
+
+function blankToNull(value: unknown) {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function sameSetting(left: unknown, right: unknown) {
+  if (left === right) return true;
+  if (left == null && right == null) return true;
+  if (typeof left === "string" || typeof right === "string") {
+    return blankToNull(left) === blankToNull(right);
+  }
+  return false;
+}
+
+function memberOnlyPatch(
+  after: Record<string, unknown>,
+  core: RegistryColumn | null | undefined,
+  storeOnMemberTable: boolean,
+) {
+  if (!core) return after;
+  const patch: Record<string, unknown> = {};
+  for (const field of ADJUSTABLE_FIELDS) {
+    if (field === "source" || field === "is_system_generated") continue;
+    const next = after[field] ?? null;
+    const current = core[field] ?? null;
+    if (
+      current == null &&
+      field in NULL_BOOLEAN_DEFAULTS &&
+      next === NULL_BOOLEAN_DEFAULTS[field]
+    ) {
+      continue;
+    }
+    const unchanged =
+      field === "domain_values"
+        ? parseDomainValues(next as string | null).join("|") ===
+          parseDomainValues(current as string | null).join("|")
+        : sameSetting(next, current);
+    if (!unchanged) patch[field] = next;
+  }
+  const nextSource = (after.source as ColumnSource | null) ?? null;
+  if (nextSource !== resolveColumnSource(core)) {
+    patch.source = nextSource;
+    patch.is_system_generated = after.is_system_generated ?? null;
+  }
+  if (storeOnMemberTable !== Boolean(core.store_on_member_table)) {
+    patch.store_on_member_table = storeOnMemberTable;
+  }
+  return patch;
+}
 
 interface ProposeChangeInputs {
   proposal_type: ProposalType;
@@ -141,6 +226,10 @@ function ProposeChangeModal({
   initialColumnName,
   initialColumn,
   lockToInitialType = false,
+  showMemberTableDefault = false,
+  schemaOnly = false,
+  coreColumn = null,
+  onCreated,
 }: ProposeChangeModalProps) {
   const queryClient = useQueryClient();
   const [showError, setShowError] = useState(false);
@@ -154,7 +243,12 @@ function ProposeChangeModal({
   >({});
   const [domainValueInput, setDomainValueInput] = useState("");
   const [domainValues, setDomainValues] = useState<string[]>([]);
+  const [storeOnMemberTable, setStoreOnMemberTable] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
+  const [confirmingSave, setConfirmingSave] = useState(false);
+  const [pendingBody, setPendingBody] = useState<CreateProposalRequest | null>(
+    null,
+  );
 
   const { register, handleSubmit, control, watch, reset, trigger, formState } =
     useForm<ProposeChangeInputs>({
@@ -224,9 +318,12 @@ function ProposeChangeModal({
     }
     setDomainValueInput("");
     setNewGroupName("");
+    setStoreOnMemberTable(Boolean(seedColumn?.store_on_member_table));
     setShowError(false);
     setPreview(null);
     setReplacementByDataset({});
+    setConfirmingSave(false);
+    setPendingBody(null);
   }, [
     open,
     initialProposalType,
@@ -239,6 +336,7 @@ function ProposeChangeModal({
   useEffect(() => {
     if (
       !open ||
+      schemaOnly ||
       !columnName ||
       (proposalType !== "add" &&
         proposalType !== "edit" &&
@@ -280,7 +378,7 @@ function ProposeChangeModal({
     return () => {
       cancelled = true;
     };
-  }, [open, datasetKey, columnName, proposalType, primaryKey]);
+  }, [open, schemaOnly, datasetKey, columnName, proposalType, primaryKey]);
 
   const addDomainValues = (input: string) => {
     // Values are stored pipe-separated, so only split pasted multi-line
@@ -314,6 +412,9 @@ function ProposeChangeModal({
       await queryClient.invalidateQueries({
         queryKey: ["schema-registry", "column-history", datasetKey],
       });
+      await queryClient.invalidateQueries({
+        queryKey: ["schema-registry", "resolved", datasetKey],
+      });
     },
   });
 
@@ -323,7 +424,21 @@ function ProposeChangeModal({
     setDomainValueInput("");
     setDomainValues([]);
     setNewGroupName("");
+    setConfirmingSave(false);
+    setPendingBody(null);
     onClose();
+  };
+
+  const sendProposal = async (body: CreateProposalRequest) => {
+    try {
+      await createProposal({ datasetKey, body });
+      onCreated?.();
+      handleClose();
+    } catch (err) {
+      console.error(err);
+      setConfirmingSave(false);
+      setShowError(true);
+    }
   };
 
   const resolveColumnGroup = (selection: string) => {
@@ -389,48 +504,62 @@ function ProposeChangeModal({
       return;
     }
 
-    const body: CreateProposalRequest = {
-      column_name: data.column_name,
-      proposal_type: data.proposal_type,
-      primary_key_replacements: replacements,
+    const source = data.source || null;
+    const afterState = {
+      data_type: data.data_type,
+      is_nullable: data.is_nullable,
+      is_important: data.is_important,
+      description: data.description || null,
+      source,
+      column_group: resolveColumnGroup(data.column_group),
+      is_system_generated:
+        source === "system_generated"
+          ? true
+          : source === "government"
+          ? false
+          : null,
+      is_mandatory: data.is_mandatory,
+      is_unique: data.is_unique,
+      primary_key: data.primary_key,
+      domain_values:
+        supportsDomainValues && domainValues.length > 0
+          ? domainValues.join("|")
+          : null,
+      range_min: supportsRange ? data.range_min ?? null : null,
+      range_max: supportsRange ? data.range_max ?? null : null,
+      precision_min: supportsPrecision ? data.precision_min ?? null : null,
+      critical_for: data.is_mandatory ? data.critical_for || null : null,
+      ...(showMemberTableDefault
+        ? { store_on_member_table: storeOnMemberTable }
+        : {}),
     };
 
-    if (data.proposal_type !== "delete") {
-      const source = data.source || null;
-      body.after_state = {
-        data_type: data.data_type,
-        is_nullable: data.is_nullable,
-        is_important: data.is_important,
-        description: data.description || null,
-        source,
-        column_group: resolveColumnGroup(data.column_group),
-        is_system_generated:
-          source === "system_generated"
-            ? true
-            : source === "government"
-            ? false
-            : null,
-        is_mandatory: data.is_mandatory,
-        is_unique: data.is_unique,
-        primary_key: data.primary_key,
-        domain_values:
-          supportsDomainValues && domainValues.length > 0
-            ? domainValues.join("|")
-            : null,
-        range_min: supportsRange ? data.range_min ?? null : null,
-        range_max: supportsRange ? data.range_max ?? null : null,
-        precision_min: supportsPrecision ? data.precision_min ?? null : null,
-        critical_for: data.is_mandatory ? data.critical_for || null : null,
-      };
+    const body: CreateProposalRequest = schemaOnly
+      ? {
+          column_name: data.column_name,
+          proposal_type: "adjust",
+          after_state: memberOnlyPatch(
+            afterState,
+            coreColumn,
+            storeOnMemberTable,
+          ),
+        }
+      : {
+          column_name: data.column_name,
+          proposal_type: data.proposal_type,
+          primary_key_replacements: replacements,
+          ...(data.proposal_type === "delete"
+            ? {}
+            : { after_state: afterState }),
+        };
+
+    if (schemaOnly) {
+      setPendingBody(body);
+      setConfirmingSave(true);
+      return;
     }
 
-    try {
-      await createProposal({ datasetKey, body });
-      handleClose();
-    } catch (err) {
-      console.error(err);
-      setShowError(true);
-    }
+    await sendProposal(body);
   };
 
   const lockedHeading = !lockToInitialType
@@ -444,389 +573,453 @@ function ProposeChangeModal({
     : null;
 
   return (
-    <Modal
-      aria-label="propose schema change modal"
-      hasScrollingContent
-      modalHeading={lockedHeading ?? "Propose Schema Change"}
-      open={open}
-      primaryButtonDisabled={
-        !formState.isValid ||
-        isPending ||
-        previewLoading ||
-        !primaryKeySelectionComplete ||
-        (proposalType !== "delete" && isCreatingGroup && !newGroupName.trim())
-      }
-      primaryButtonText={
-        lockToInitialType && initialProposalType === "delete"
-          ? "Submit delete proposal"
-          : "Submit proposal"
-      }
-      secondaryButtonText="Cancel"
-      danger={lockToInitialType && initialProposalType === "delete"}
-      onRequestClose={handleClose}
-      onRequestSubmit={handleSubmit(onSubmit)}
-    >
-      <form aria-label="propose schema change form" className="mb-8">
-        <Stack gap={5}>
-          {!lockToInitialType && (
-            <Controller
-              name="proposal_type"
-              control={control}
-              render={({ field }) => (
-                <Select id="proposal_type" labelText="Change type" {...field}>
-                  <SelectItem text="Add column" value="add" />
-                  <SelectItem text="Edit column" value="edit" />
-                  <SelectItem text="Delete column" value="delete" />
-                </Select>
-              )}
-            />
-          )}
-
-          {lockToInitialType && proposalType === "delete" ? (
-            <p>
-              This creates a proposal to remove <b>{initialColumnName}</b> from
-              this schema.
+    <>
+      <Modal
+        aria-label="propose schema change modal"
+        hasScrollingContent
+        modalHeading={lockedHeading ?? "Propose Schema Change"}
+        open={open}
+        primaryButtonDisabled={
+          !formState.isValid ||
+          isPending ||
+          previewLoading ||
+          !primaryKeySelectionComplete ||
+          (proposalType !== "delete" && isCreatingGroup && !newGroupName.trim())
+        }
+        primaryButtonText={
+          lockToInitialType && initialProposalType === "delete"
+            ? "Submit delete proposal"
+            : "Submit proposal"
+        }
+        secondaryButtonText="Cancel"
+        danger={lockToInitialType && initialProposalType === "delete"}
+        onRequestClose={handleClose}
+        onRequestSubmit={handleSubmit(onSubmit)}
+      >
+        <form aria-label="propose schema change form" className="mb-8">
+          {schemaOnly && (
+            <p className="mb-4 text-xs italic text-giga-dark-gray">
+              * {SCHEMA_ONLY_MESSAGE}
             </p>
-          ) : proposalType === "add" ? (
-            <TextInput
-              id="column_name"
-              labelText="Column name"
-              {...register("column_name", { required: true })}
-            />
-          ) : lockToInitialType ? null : (
-            <Controller
-              name="column_name"
-              control={control}
-              rules={{ required: true }}
-              render={({ field }) => (
-                <Select id="column_name" labelText="Column" {...field}>
-                  <SelectItem text="Select a column" value="" />
-                  {columns.map(column => (
-                    <SelectItem
-                      key={column.name}
-                      text={column.name}
-                      value={column.name}
-                    />
-                  ))}
-                </Select>
-              )}
-            />
           )}
+          <Stack gap={5}>
+            {!lockToInitialType && (
+              <Controller
+                name="proposal_type"
+                control={control}
+                render={({ field }) => (
+                  <Select id="proposal_type" labelText="Change type" {...field}>
+                    <SelectItem text="Add column" value="add" />
+                    <SelectItem text="Edit column" value="edit" />
+                    <SelectItem text="Delete column" value="delete" />
+                  </Select>
+                )}
+              />
+            )}
 
-          {proposalType !== "delete" && (
-            <>
-              <Select
-                id="data_type"
-                labelText="Data type"
-                {...register("data_type", { required: true })}
-              >
-                <SelectItem text="Select a data type" value="" />
-                <SelectItem text="String" value="string" />
-                <SelectItem text="Integer" value="integer" />
-                <SelectItem text="Long" value="long" />
-                <SelectItem text="Float" value="float" />
-                <SelectItem text="Double" value="double" />
-                <SelectItem text="Timestamp" value="timestamp" />
-                <SelectItem text="Boolean" value="boolean" />
-              </Select>
-              <TextInput
-                id="description"
-                labelText="Description"
-                {...register("description")}
-              />
-              <Controller
-                name="source"
-                control={control}
-                render={({ field }) => (
-                  <Select id="source" labelText="Source" {...field}>
-                    <SelectItem text="Not set" value="" />
-                    <SelectItem text="Government" value="government" />
-                    <SelectItem
-                      text="System Generated"
-                      value="system_generated"
-                    />
-                  </Select>
-                )}
-              />
-              <Controller
-                name="column_group"
-                control={control}
-                render={({ field }) => (
-                  <Select
-                    id="column_group"
-                    labelText="Column group"
-                    helperText="Groups organize columns on the upload mapping screen."
-                    {...field}
-                    onChange={event => {
-                      field.onChange(event);
-                      if (event.target.value !== CREATE_NEW_GROUP) {
-                        setNewGroupName("");
-                      }
-                    }}
-                  >
-                    <SelectItem text="Not set" value="" />
-                    {existingGroups.map(group => (
-                      <SelectItem key={group} text={group} value={group} />
-                    ))}
-                    <SelectItem
-                      text="Create new group…"
-                      value={CREATE_NEW_GROUP}
-                    />
-                  </Select>
-                )}
-              />
-              {isCreatingGroup && (
-                <TextInput
-                  id="new_column_group"
-                  labelText="New group name"
-                  value={newGroupName}
-                  onChange={event => setNewGroupName(event.target.value)}
-                />
-              )}
-              <div className="flex flex-wrap gap-4">
-                <Checkbox
-                  id="is_nullable"
-                  labelText="Nullable"
-                  {...register("is_nullable")}
-                />
-                <Checkbox
-                  id="is_important"
-                  labelText="Important"
-                  {...register("is_important")}
-                />
-                <Checkbox
-                  id="is_mandatory"
-                  labelText="Mandatory (DQ)"
-                  {...register("is_mandatory")}
-                />
-                <Checkbox
-                  id="is_unique"
-                  labelText="Unique (DQ)"
-                  {...register("is_unique")}
-                />
-                <Checkbox
-                  id="primary_key"
-                  labelText="Primary key"
-                  {...register("primary_key")}
-                />
-              </div>
-              <p className="text-sm text-giga-dark-gray">
-                A resolved schema has one primary key. It is on the core schema,
-                or on each dataset when the core has none. Setting it here
-                clears the flag on the other columns and on the other side.
+            {lockToInitialType && proposalType === "delete" ? (
+              <p>
+                This creates a proposal to remove <b>{initialColumnName}</b>{" "}
+                from this schema.
               </p>
-              {isMandatory && (
+            ) : proposalType === "add" ? (
+              <TextInput
+                id="column_name"
+                labelText="Column name"
+                {...register("column_name", { required: true })}
+              />
+            ) : lockToInitialType ? null : (
+              <Controller
+                name="column_name"
+                control={control}
+                rules={{ required: true }}
+                render={({ field }) => (
+                  <Select id="column_name" labelText="Column" {...field}>
+                    <SelectItem text="Select a column" value="" />
+                    {columns.map(column => (
+                      <SelectItem
+                        key={column.name}
+                        text={column.name}
+                        value={column.name}
+                      />
+                    ))}
+                  </Select>
+                )}
+              />
+            )}
+
+            {proposalType !== "delete" && (
+              <>
+                <Select
+                  id="data_type"
+                  labelText="Data type"
+                  {...register("data_type", { required: true })}
+                >
+                  <SelectItem text="Select a data type" value="" />
+                  <SelectItem text="String" value="string" />
+                  <SelectItem text="Integer" value="integer" />
+                  <SelectItem text="Long" value="long" />
+                  <SelectItem text="Float" value="float" />
+                  <SelectItem text="Double" value="double" />
+                  <SelectItem text="Timestamp" value="timestamp" />
+                  <SelectItem text="Boolean" value="boolean" />
+                </Select>
+                <TextInput
+                  id="description"
+                  labelText="Description"
+                  {...register("description")}
+                />
                 <Controller
-                  name="critical_for"
+                  name="source"
                   control={control}
                   render={({ field }) => (
-                    <Select
-                      id="critical_for"
-                      labelText="Critical for"
-                      {...field}
-                    >
+                    <Select id="source" labelText="Source" {...field}>
                       <SelectItem text="Not set" value="" />
-                      <SelectItem text="Always" value="always" />
-                      <SelectItem text="Create only" value="create_only" />
+                      <SelectItem text="Government" value="government" />
+                      <SelectItem
+                        text="System Generated"
+                        value="system_generated"
+                      />
                     </Select>
                   )}
                 />
-              )}
-              {supportsDomainValues && (
-                <div>
-                  <TextInput
-                    id="domain_values"
-                    labelText="Domain values (optional)"
-                    helperText="Press Enter after each value. Commas are allowed inside a value; paste multiple values on separate lines."
-                    value={domainValueInput}
-                    onBlur={() => addDomainValues(domainValueInput)}
-                    onChange={event => setDomainValueInput(event.target.value)}
-                    onKeyDown={event => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        addDomainValues(domainValueInput);
-                      }
-                    }}
-                    onPaste={event => {
-                      const pastedText = event.clipboardData.getData("text");
-                      if (pastedText.includes("\n")) {
-                        event.preventDefault();
-                        addDomainValues(pastedText);
-                      }
-                    }}
-                  />
-                  {domainValues.length > 0 && (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {domainValues.map(value => (
-                        <Tag
-                          key={value}
-                          filter
-                          type="blue"
-                          onClose={() =>
-                            setDomainValues(currentValues =>
-                              currentValues.filter(item => item !== value),
-                            )
-                          }
-                        >
-                          {value}
-                        </Tag>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-              {supportsRange && (
-                <div className="flex gap-4">
-                  <Controller
-                    name="range_min"
-                    control={control}
-                    rules={{
-                      validate: value =>
-                        typeof value === "number" && !Number.isNaN(value)
-                          ? true
-                          : "Range min is required",
-                    }}
-                    render={({ field, fieldState }) => (
-                      <NumberInput
-                        id="range_min"
-                        label="Range min"
-                        allowEmpty
-                        invalid={fieldState.invalid}
-                        invalidText={fieldState.error?.message}
-                        value={field.value ?? ""}
-                        onChange={(_, { value }) =>
-                          field.onChange(
-                            value === "" || value === undefined
-                              ? undefined
-                              : Number(value),
-                          )
-                        }
-                      />
-                    )}
-                  />
-                  <Controller
-                    name="range_max"
-                    control={control}
-                    rules={{
-                      validate: value =>
-                        typeof value === "number" && !Number.isNaN(value)
-                          ? true
-                          : "Range max is required",
-                    }}
-                    render={({ field, fieldState }) => (
-                      <NumberInput
-                        id="range_max"
-                        label="Range max"
-                        allowEmpty
-                        invalid={fieldState.invalid}
-                        invalidText={fieldState.error?.message}
-                        value={field.value ?? ""}
-                        onChange={(_, { value }) =>
-                          field.onChange(
-                            value === "" || value === undefined
-                              ? undefined
-                              : Number(value),
-                          )
-                        }
-                      />
-                    )}
-                  />
-                </div>
-              )}
-              {supportsPrecision && (
                 <Controller
-                  name="precision_min"
+                  name="column_group"
                   control={control}
                   render={({ field }) => (
-                    <NumberInput
-                      id="precision_min"
-                      label="Precision min"
-                      allowEmpty
-                      value={field.value ?? ""}
-                      onChange={(_, { value }) =>
-                        field.onChange(
-                          value === "" || value === undefined
-                            ? undefined
-                            : Number(value),
-                        )
+                    <Select
+                      id="column_group"
+                      labelText="Column group"
+                      helperText="Groups organize columns on the upload mapping screen."
+                      {...field}
+                      onChange={event => {
+                        field.onChange(event);
+                        if (event.target.value !== CREATE_NEW_GROUP) {
+                          setNewGroupName("");
+                        }
+                      }}
+                    >
+                      <SelectItem text="Not set" value="" />
+                      {existingGroups.map(group => (
+                        <SelectItem key={group} text={group} value={group} />
+                      ))}
+                      <SelectItem
+                        text="Create new group…"
+                        value={CREATE_NEW_GROUP}
+                      />
+                    </Select>
+                  )}
+                />
+                {isCreatingGroup && (
+                  <TextInput
+                    id="new_column_group"
+                    labelText="New group name"
+                    value={newGroupName}
+                    onChange={event => setNewGroupName(event.target.value)}
+                  />
+                )}
+                <div className="flex flex-wrap gap-4">
+                  <Checkbox
+                    id="is_nullable"
+                    labelText="Nullable"
+                    {...register("is_nullable")}
+                  />
+                  <Checkbox
+                    id="is_important"
+                    labelText="Important"
+                    {...register("is_important")}
+                  />
+                  <Checkbox
+                    id="is_mandatory"
+                    labelText="Mandatory (DQ)"
+                    {...register("is_mandatory")}
+                  />
+                  <Checkbox
+                    id="is_unique"
+                    labelText="Unique (DQ)"
+                    {...register("is_unique")}
+                  />
+                  <Checkbox
+                    id="primary_key"
+                    labelText="Primary key"
+                    {...register("primary_key")}
+                  />
+                  {showMemberTableDefault && (
+                    <Checkbox
+                      id="store_on_member_table"
+                      labelText="Store on member tables by default"
+                      checked={storeOnMemberTable}
+                      onChange={(_event, { checked }) =>
+                        setStoreOnMemberTable(checked)
                       }
                     />
                   )}
-                />
-              )}
-            </>
-          )}
+                </div>
+                {showMemberTableDefault && (
+                  <p className="text-sm text-giga-dark-gray">
+                    Each member schema can still choose whether this column is
+                    stored on its own table.
+                  </p>
+                )}
+                {!schemaOnly && (
+                  <p className="text-sm text-giga-dark-gray">
+                    A resolved schema has one primary key. It is on the core
+                    schema, or on each dataset when the core has none. Setting
+                    it here clears the flag on the other columns and on the
+                    other side.
+                  </p>
+                )}
+                {isMandatory && (
+                  <Controller
+                    name="critical_for"
+                    control={control}
+                    render={({ field }) => (
+                      <Select
+                        id="critical_for"
+                        labelText="Critical for"
+                        {...field}
+                      >
+                        <SelectItem text="Not set" value="" />
+                        <SelectItem text="Always" value="always" />
+                        <SelectItem text="Create only" value="create_only" />
+                      </Select>
+                    )}
+                  />
+                )}
+                {supportsDomainValues && (
+                  <div>
+                    <TextInput
+                      id="domain_values"
+                      labelText="Domain values (optional)"
+                      helperText="Press Enter after each value. Commas are allowed inside a value; paste multiple values on separate lines."
+                      value={domainValueInput}
+                      onBlur={() => addDomainValues(domainValueInput)}
+                      onChange={event =>
+                        setDomainValueInput(event.target.value)
+                      }
+                      onKeyDown={event => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          addDomainValues(domainValueInput);
+                        }
+                      }}
+                      onPaste={event => {
+                        const pastedText = event.clipboardData.getData("text");
+                        if (pastedText.includes("\n")) {
+                          event.preventDefault();
+                          addDomainValues(pastedText);
+                        }
+                      }}
+                    />
+                    {domainValues.length > 0 && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {domainValues.map(value => (
+                          <Tag
+                            key={value}
+                            filter
+                            type="blue"
+                            onClose={() =>
+                              setDomainValues(currentValues =>
+                                currentValues.filter(item => item !== value),
+                              )
+                            }
+                          >
+                            {value}
+                          </Tag>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {supportsRange && (
+                  <div className="flex gap-4">
+                    <Controller
+                      name="range_min"
+                      control={control}
+                      rules={{
+                        validate: value =>
+                          typeof value === "number" && !Number.isNaN(value)
+                            ? true
+                            : "Range min is required",
+                      }}
+                      render={({ field, fieldState }) => (
+                        <NumberInput
+                          id="range_min"
+                          label="Range min"
+                          allowEmpty
+                          invalid={fieldState.invalid}
+                          invalidText={fieldState.error?.message}
+                          value={field.value ?? ""}
+                          onChange={(_, { value }) =>
+                            field.onChange(
+                              value === "" || value === undefined
+                                ? undefined
+                                : Number(value),
+                            )
+                          }
+                        />
+                      )}
+                    />
+                    <Controller
+                      name="range_max"
+                      control={control}
+                      rules={{
+                        validate: value =>
+                          typeof value === "number" && !Number.isNaN(value)
+                            ? true
+                            : "Range max is required",
+                      }}
+                      render={({ field, fieldState }) => (
+                        <NumberInput
+                          id="range_max"
+                          label="Range max"
+                          allowEmpty
+                          invalid={fieldState.invalid}
+                          invalidText={fieldState.error?.message}
+                          value={field.value ?? ""}
+                          onChange={(_, { value }) =>
+                            field.onChange(
+                              value === "" || value === undefined
+                                ? undefined
+                                : Number(value),
+                            )
+                          }
+                        />
+                      )}
+                    />
+                  </div>
+                )}
+                {supportsPrecision && (
+                  <Controller
+                    name="precision_min"
+                    control={control}
+                    render={({ field }) => (
+                      <NumberInput
+                        id="precision_min"
+                        label="Precision min"
+                        allowEmpty
+                        value={field.value ?? ""}
+                        onChange={(_, { value }) =>
+                          field.onChange(
+                            value === "" || value === undefined
+                              ? undefined
+                              : Number(value),
+                          )
+                        }
+                      />
+                    )}
+                  />
+                )}
+              </>
+            )}
 
-          {preview && !preview.valid && (
-            <Stack gap={4}>
-              {preview.message && (
-                <p className="text-sm text-giga-dark-gray">{preview.message}</p>
-              )}
-              {preview.core_choice && preview.schema_choices.length > 0 && (
-                <Select
-                  id="primary_key_assignment_mode"
-                  labelText="Where the primary key goes"
-                  value={assignmentMode}
-                  onChange={event => {
-                    setAssignmentMode(
-                      event.target.value === "core" ? "core" : "schemas",
-                    );
-                    setReplacementByDataset({});
-                  }}
-                >
-                  <SelectItem
-                    text={`One column on ${preview.core_choice.dataset_key} for every dataset`}
-                    value="core"
-                  />
-                  <SelectItem
-                    text="A column on each dataset that would have none"
-                    value="schemas"
-                  />
-                </Select>
-              )}
-              {assignmentMode === "core" && preview.core_choice && (
-                <PrimaryKeyColumnSelect
-                  choice={preview.core_choice}
-                  label={`Primary key on ${preview.core_choice.dataset_key}`}
-                  value={
-                    replacementByDataset[preview.core_choice.dataset_key] ?? ""
-                  }
-                  onChange={column =>
-                    setReplacementByDataset({
-                      [preview.core_choice?.dataset_key ?? ""]: column,
-                    })
-                  }
-                />
-              )}
-              {assignmentMode === "schemas" &&
-                preview.schema_choices.map(choice => (
+            {preview && !preview.valid && (
+              <Stack gap={4}>
+                {preview.message && (
+                  <p className="text-sm text-giga-dark-gray">
+                    {preview.message}
+                  </p>
+                )}
+                {preview.core_choice && preview.schema_choices.length > 0 && (
+                  <Select
+                    id="primary_key_assignment_mode"
+                    labelText="Where the primary key goes"
+                    value={assignmentMode}
+                    onChange={event => {
+                      setAssignmentMode(
+                        event.target.value === "core" ? "core" : "schemas",
+                      );
+                      setReplacementByDataset({});
+                    }}
+                  >
+                    <SelectItem
+                      text={`One column on ${preview.core_choice.dataset_key} for every dataset`}
+                      value="core"
+                    />
+                    <SelectItem
+                      text="A column on each dataset that would have none"
+                      value="schemas"
+                    />
+                  </Select>
+                )}
+                {assignmentMode === "core" && preview.core_choice && (
                   <PrimaryKeyColumnSelect
-                    key={choice.dataset_key}
-                    choice={choice}
-                    label={`Primary key for ${choice.dataset_key}`}
-                    value={replacementByDataset[choice.dataset_key] ?? ""}
+                    choice={preview.core_choice}
+                    label={`Primary key on ${preview.core_choice.dataset_key}`}
+                    value={
+                      replacementByDataset[preview.core_choice.dataset_key] ??
+                      ""
+                    }
                     onChange={column =>
-                      setReplacementByDataset(current => ({
-                        ...current,
-                        [choice.dataset_key]: column,
-                      }))
+                      setReplacementByDataset({
+                        [preview.core_choice?.dataset_key ?? ""]: column,
+                      })
                     }
                   />
-                ))}
-            </Stack>
-          )}
+                )}
+                {assignmentMode === "schemas" &&
+                  preview.schema_choices.map(choice => (
+                    <PrimaryKeyColumnSelect
+                      key={choice.dataset_key}
+                      choice={choice}
+                      label={`Primary key for ${choice.dataset_key}`}
+                      value={replacementByDataset[choice.dataset_key] ?? ""}
+                      onChange={column =>
+                        setReplacementByDataset(current => ({
+                          ...current,
+                          [choice.dataset_key]: column,
+                        }))
+                      }
+                    />
+                  ))}
+              </Stack>
+            )}
 
-          {showError && (
-            <InlineNotification
-              kind="error"
-              title="Could not submit proposal"
-              subtitle="A pending proposal may already exist for this column."
-              onCloseButtonClick={() => setShowError(false)}
-            />
+            {showError && (
+              <InlineNotification
+                kind="error"
+                title="Could not submit proposal"
+                subtitle="A pending proposal may already exist for this column."
+                onCloseButtonClick={() => setShowError(false)}
+              />
+            )}
+          </Stack>
+          {schemaOnly && (
+            <div className="mt-8 border-t border-carbon-datatable-grey pt-5">
+              <p className="mb-3 text-sm font-semibold">This schema's table</p>
+              <Checkbox
+                id="store_on_this_table"
+                labelText="Store this column on this table"
+                checked={storeOnMemberTable}
+                onChange={(_event, { checked }) =>
+                  setStoreOnMemberTable(checked)
+                }
+              />
+              <p className="mt-2 text-xs italic text-giga-dark-gray">
+                * The core table keeps this column either way.
+              </p>
+            </div>
           )}
-        </Stack>
-      </form>
-    </Modal>
+        </form>
+      </Modal>
+      <Modal
+        aria-label="confirm schema-only edit"
+        size="xs"
+        modalHeading="Save changes"
+        open={confirmingSave}
+        primaryButtonDisabled={isPending}
+        primaryButtonText="Save"
+        secondaryButtonText="Cancel"
+        onRequestClose={() => setConfirmingSave(false)}
+        onRequestSubmit={() => {
+          if (pendingBody) void sendProposal(pendingBody);
+        }}
+      >
+        <p className="text-xs italic text-giga-dark-gray">
+          This core column is being edited for this schema only.
+        </p>
+      </Modal>
+    </>
   );
 }
 
