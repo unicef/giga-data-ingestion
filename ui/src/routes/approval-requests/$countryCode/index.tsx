@@ -23,6 +23,7 @@ import { validateSearchParams } from "@/utils/pagination.ts";
 const columns: DataTableHeader[] = [
   { key: "upload_id", header: "Upload ID" },
   { key: "dataset", header: "Dataset" },
+  { key: "facility", header: "Facility" },
   { key: "uploaded_at", header: "Uploaded" },
   { key: "uploader_email", header: "Uploaded By" },
   { key: "rows_added", header: "Rows to Add" },
@@ -98,6 +99,7 @@ function UploadsForCountry() {
       uploadsData.data.map(upload => ({
         ...upload,
         id: upload.upload_id,
+        facility: upload.facility?.trim() ? upload.facility : "—",
         rows_added: commaNumber(upload.rows_added),
         rows_updated: commaNumber(upload.rows_updated),
         rows_deleted: commaNumber(upload.rows_deleted),

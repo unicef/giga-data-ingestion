@@ -15,6 +15,7 @@ class CountryPendingListing(BaseModel):
 class UploadListing(BaseModel):
     upload_id: str
     dataset: str
+    facility: str | None = None
     uploaded_at: AwareDatetime
     uploader_email: str
     rows_added: int

@@ -61,6 +61,23 @@ def _profile_by_approval_label(label: str) -> FacilityProfile | None:
     return None
 
 
+def _facility_display_name(
+    *,
+    approval_label: str | None,
+    schema_key: str | None,
+) -> str | None:
+    """Human-readable facility for pending-upload listings."""
+    profile = _profile_by_approval_label(approval_label) if approval_label else None
+    if profile is None and schema_key:
+        try:
+            profile = get_facility_profile(schema_key)
+        except FacilityProfileError:
+            profile = None
+    if profile is None:
+        return None
+    return profile.facility_type.replace("_", " ").strip().title() or None
+
+
 @dataclass(frozen=True)
 class _StagingTarget:
     """Where one country's pending changes for a dataset live.
@@ -514,10 +531,17 @@ async def list_uploads_for_country(
         entry = pending_uploads[upload_id]
         file_upload = file_upload_map.get(upload_id)
         deletion_request = deletion_map.get(upload_id)
+        # entry["dataset"] is the ApprovalRequest label (e.g. "School Geolocation")
+        approval_label = entry.get("dataset")
+        facility = _facility_display_name(
+            approval_label=approval_label,
+            schema_key=file_upload.schema_key if file_upload else None,
+        )
         body.append(
             UploadListing(
                 upload_id=upload_id,
                 dataset=file_upload.dataset if file_upload else "geolocation deletion",
+                facility=facility,
                 uploaded_at=file_upload.created
                 if file_upload
                 else (

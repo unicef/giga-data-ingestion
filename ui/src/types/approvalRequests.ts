@@ -10,6 +10,7 @@ export interface CountryPendingListing {
 export interface UploadListing {
   upload_id: string;
   dataset: string;
+  facility?: string | null;
   uploaded_at: string;
   uploader_email: string;
   rows_added: number;
