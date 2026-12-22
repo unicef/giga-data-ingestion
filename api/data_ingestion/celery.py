@@ -36,10 +36,5 @@ celery.conf.update(
 )
 
 
-@celery.on_after_finalize.connect
-def setup_periodic_tasks(_, **__):
-    celery.autodiscover_tasks(["data_ingestion.tasks"], force=True)
-
-
 if __name__ == "__main__":
     celery.start()
